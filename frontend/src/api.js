@@ -35,6 +35,26 @@ export async function api(path, { method = 'GET', body } = {}) {
   return res.json()
 }
 
+export async function uploadFile(path, file) {
+  const fd = new FormData()
+  fd.append('file', file)
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${getToken() || ''}` },
+    body: fd,
+  })
+  if (res.status === 401) {
+    clearSession()
+    window.dispatchEvent(new Event('auth:expired'))
+    throw new Error('Unauthorized')
+  }
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}))
+    throw new Error(data.detail || `HTTP ${res.status}`)
+  }
+  return res.json()
+}
+
 export function connectWS(onMessage, onOpen) {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws'
   const ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(getToken() || '')}`)

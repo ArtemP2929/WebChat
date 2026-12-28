@@ -2,6 +2,7 @@ frontend/node_modules
 frontend/dist
 backend/__pycache__
 backend/data
+uploads
 .git
 *.md
 !README.md

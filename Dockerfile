@@ -14,10 +14,12 @@ COPY backend/requirements.txt backend/requirements.txt
 RUN pip install --no-cache-dir -r backend/requirements.txt
 
 COPY backend/ backend/
+COPY static/ static/
 COPY --from=frontend /app/frontend/dist frontend/dist
 
 ENV PORT=8000 \
-    DB_PATH=/app/data/messenger.db
+    DB_PATH=/app/data/messenger.db \
+    UPLOAD_DIR=/app/data/uploads
 RUN mkdir -p /app/data
 
 EXPOSE 8000

@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import jwt
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -21,9 +21,16 @@ JWT_SECRET = os.environ.get("JWT_SECRET", "dev-secret-change-me")
 JWT_ALG = "HS256"
 TOKEN_TTL = 60 * 60 * 24 * 30  # 30 days
 STATIC_DIR = BASE_DIR / "frontend" / "dist"
+UPLOAD_DIR = Path(os.environ.get("UPLOAD_DIR", BASE_DIR / "uploads"))
+STICKERS_DIR = BASE_DIR / "static" / "stickers"
 USERNAME_RE = re.compile(r"^[a-zA-Z0-9_]{3,20}$")
+ALLOWED_IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB
 
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+(UPLOAD_DIR / "avatars").mkdir(parents=True, exist_ok=True)
+STICKERS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 @contextmanager
@@ -76,6 +83,15 @@ def init_db():
                 "INSERT INTO conversations (id, type, created_at) VALUES ('general', 'general', ?)",
                 (int(time.time()),),
             )
+        # lightweight migrations for existing databases
+        def add_column(table: str, column: str, ddl: str):
+            cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+            if column not in cols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+        add_column("users", "avatar_url", "TEXT")
+        add_column("messages", "kind", "TEXT NOT NULL DEFAULT 'text'")
+        add_column("messages", "media_url", "TEXT")
 
 
 # ---------- password hashing (PBKDF2-HMAC-SHA256, stdlib only) ----------
@@ -199,7 +215,12 @@ class SendIn(BaseModel):
 # ---------- helpers ----------
 
 def public_user(row) -> dict:
-    return {"id": row["id"], "username": row["username"]}
+    keys = set(row.keys()) if hasattr(row, "keys") else set()
+    return {
+        "id": row["id"],
+        "username": row["username"],
+        "avatar_url": row["avatar_url"] if "avatar_url" in keys else None,
+    }
 
 
 def is_member(conn, conv_id: str, user_id: int) -> bool:
@@ -212,7 +233,7 @@ def is_member(conn, conv_id: str, user_id: int) -> bool:
 
 def conv_other_user(conn, conv_id: str, me_id: int) -> dict | None:
     row = conn.execute(
-        """SELECT u.id, u.username FROM members m JOIN users u ON u.id=m.user_id
+        """SELECT u.id, u.username, u.avatar_url FROM members m JOIN users u ON u.id=m.user_id
            WHERE m.conversation_id=? AND m.user_id!=?""",
         (conv_id, me_id),
     ).fetchone()
@@ -267,10 +288,53 @@ def me(user_id: int = Depends(get_current_user)):
 def search_users(q: str = Query(min_length=1), user_id: int = Depends(get_current_user)):
     with db() as conn:
         rows = conn.execute(
-            "SELECT id, username FROM users WHERE username LIKE ? AND id != ? LIMIT 10",
+            "SELECT id, username, avatar_url FROM users WHERE username LIKE ? AND id != ? LIMIT 10",
             (f"%{q}%", user_id),
         ).fetchall()
-    return [dict(r) for r in rows]
+    return [public_user(r) for r in rows]
+
+
+# ---------- uploads & stickers ----------
+
+async def save_upload(file: UploadFile, subdir: str) -> str:
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in ALLOWED_IMAGE_EXT:
+        raise HTTPException(400, "Only PNG, JPG, WEBP or GIF images are allowed")
+    data = await file.read()
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(400, "File is too large (max 5 MB)")
+    if not data:
+        raise HTTPException(400, "Empty file")
+    target_dir = UPLOAD_DIR / subdir
+    target_dir.mkdir(parents=True, exist_ok=True)
+    filename = f"{uuid.uuid4().hex}{ext}"
+    (target_dir / filename).write_bytes(data)
+    return f"/uploads/{subdir}/{filename}"
+
+
+@app.post("/api/upload")
+async def upload_image(file: UploadFile = File(...), user_id: int = Depends(get_current_user)):
+    url = await save_upload(file, "images")
+    return {"url": url}
+
+
+@app.post("/api/me/avatar")
+async def set_avatar(file: UploadFile = File(...), user_id: int = Depends(get_current_user)):
+    url = await save_upload(file, "avatars")
+    with db() as conn:
+        conn.execute("UPDATE users SET avatar_url=? WHERE id=?", (url, user_id))
+        row = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    return {"user": public_user(row)}
+
+
+@app.get("/api/stickers")
+def list_stickers():
+    exts = ALLOWED_IMAGE_EXT
+    files = sorted(
+        p.name for p in STICKERS_DIR.iterdir()
+        if p.is_file() and p.suffix.lower() in exts
+    )
+    return [{"name": n, "url": f"/stickers/{n}"} for n in files]
 
 
 # ---------- conversations ----------
@@ -307,7 +371,7 @@ def list_conversations(user_id: int = Depends(get_current_user)):
         for r in rows:
             if r["type"] == "general":
                 last = conn.execute(
-                    "SELECT text, created_at FROM messages WHERE conversation_id='general' ORDER BY id DESC LIMIT 1"
+                    "SELECT text, kind, created_at FROM messages WHERE conversation_id='general' ORDER BY id DESC LIMIT 1"
                 ).fetchone()
                 result.append({
                     "id": "general",
@@ -319,7 +383,7 @@ def list_conversations(user_id: int = Depends(get_current_user)):
             else:
                 other = conv_other_user(conn, r["id"], user_id)
                 last = conn.execute(
-                    "SELECT text, created_at FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT 1",
+                    "SELECT text, kind, created_at FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT 1",
                     (r["id"],),
                 ).fetchone()
                 result.append({
@@ -354,7 +418,8 @@ def get_messages(conv_id: str, before: int = Query(default=0), limit: int = Quer
             raise HTTPException(403, "Not a member")
         if before:
             rows = conn.execute(
-                """SELECT m.id, m.text, m.created_at, m.sender_id, u.username AS sender
+                """SELECT m.id, m.text, m.kind, m.media_url, m.created_at, m.sender_id,
+                          u.username AS sender, u.avatar_url AS sender_avatar
                    FROM messages m JOIN users u ON u.id=m.sender_id
                    WHERE m.conversation_id=? AND m.id < ?
                    ORDER BY m.id DESC LIMIT ?""",
@@ -362,7 +427,8 @@ def get_messages(conv_id: str, before: int = Query(default=0), limit: int = Quer
             ).fetchall()
         else:
             rows = conn.execute(
-                """SELECT m.id, m.text, m.created_at, u.username AS sender, m.sender_id
+                """SELECT m.id, m.text, m.kind, m.media_url, m.created_at, m.sender_id,
+                          u.username AS sender, u.avatar_url AS sender_avatar
                    FROM messages m JOIN users u ON u.id=m.sender_id
                    WHERE m.conversation_id=?
                    ORDER BY m.id DESC LIMIT ?""",
@@ -391,19 +457,37 @@ async def websocket_endpoint(ws: WebSocket, token: str = ""):
             mtype = data.get("type")
             if mtype != "send":
                 continue
-            text = (data.get("text") or "").strip()
             conv_id = data.get("conv_id")
-            if not text or len(text) > 2000 or not conv_id:
+            if not conv_id:
                 continue
+            kind = data.get("kind") or "text"
+            if kind not in ("text", "image", "sticker"):
+                continue
+            text = (data.get("text") or "").strip()
+            media = (data.get("media") or "").strip()
+            if kind == "text":
+                if not text or len(text) > 2000:
+                    continue
+                media = None
+            elif kind == "image":
+                if not media.startswith("/uploads/") or len(media) > 300:
+                    continue
+                text = ""
+            else:  # sticker
+                if not media.startswith("/stickers/") or len(media) > 300:
+                    continue
+                text = ""
             with db() as conn:
                 if not is_member(conn, conv_id, user_id):
                     continue
                 cur = conn.execute(
-                    "INSERT INTO messages (conversation_id, sender_id, text, created_at) VALUES (?,?,?,?)",
-                    (conv_id, user_id, text, int(time.time())),
+                    """INSERT INTO messages (conversation_id, sender_id, text, kind, media_url, created_at)
+                       VALUES (?,?,?,?,?,?)""",
+                    (conv_id, user_id, text, kind, media, int(time.time())),
                 )
                 row = conn.execute(
-                    """SELECT m.id, m.text, m.created_at, m.sender_id, u.username AS sender
+                    """SELECT m.id, m.text, m.kind, m.media_url, m.created_at, m.sender_id,
+                              u.username AS sender, u.avatar_url AS sender_avatar
                        FROM messages m JOIN users u ON u.id=m.sender_id WHERE m.id=?""",
                     (cur.lastrowid,),
                 ).fetchone()
@@ -415,7 +499,10 @@ async def websocket_endpoint(ws: WebSocket, token: str = ""):
         await manager.broadcast_presence()
 
 
-# ---------- static frontend (production build) ----------
+# ---------- static files & frontend ----------
+
+app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
+app.mount("/stickers", StaticFiles(directory=STICKERS_DIR), name="stickers")
 
 if STATIC_DIR.exists():
     app.mount("/assets", StaticFiles(directory=STATIC_DIR / "assets"), name="assets")

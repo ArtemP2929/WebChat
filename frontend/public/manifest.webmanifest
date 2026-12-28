@@ -1,6 +1,6 @@
 {
-  "name": "Realtime Messenger",
-  "short_name": "Messenger",
+  "name": "WebChat",
+  "short_name": "WebChat",
   "description": "Real-time messenger for live chat",
   "start_url": "/",
   "scope": "/",

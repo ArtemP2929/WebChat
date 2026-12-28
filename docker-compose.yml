@@ -7,6 +7,7 @@ services:
       # change this to a long random string in production
       JWT_SECRET: ${JWT_SECRET:-dev-secret-change-me}
       DB_PATH: /app/data/messenger.db
+      UPLOAD_DIR: /app/data/uploads
     volumes:
       - messenger-data:/app/data
     restart: unless-stopped

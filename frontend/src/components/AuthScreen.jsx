@@ -32,7 +32,7 @@ export default function AuthScreen({ onAuth }) {
               <path d="M12 2 L22 12 L12 22 L2 12 Z" />
             </svg>
           </div>
-          <h1 className="text-2xl font-bold text-white">Messenger</h1>
+          <h1 className="text-2xl font-bold text-white">WebChat</h1>
           <p className="text-slate-400 text-sm mt-1">Real-time chat for live conversations</p>
         </div>
 

@@ -65,5 +65,5 @@ export default function App() {
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!user) return <AuthScreen onAuth={setUser} />
-  return <ChatScreen user={user} ws={ws} online={online} onLogout={logout} />
+  return <ChatScreen user={user} ws={ws} online={online} onLogout={logout} onUserUpdate={setUser} />
 }

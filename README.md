@@ -17,7 +17,26 @@ Telegram-Web-style dark UI, works on desktop and mobile, installable as an app.
 - Private **1-on-1 dialogs** — find users by login in the sidebar search
 - Instant delivery over WebSockets, full message history in SQLite
 - Online presence indicators
+- **Photo messages** — PNG/JPG/WEBP/GIF up to 5 MB, with preview before sending
+- **Avatars** — tap your avatar in the sidebar to upload one (PNG/JPG/WEBP/GIF)
+- **Stickers** — smiley button opens a sticker grid; add your own PNG/WEBP files
+  to `static/stickers/` and they appear automatically (served at `/stickers/`)
+- **Notifications** — browser Notification API + sound + unread counter in the
+  tab title while the tab is hidden
 - Installable PWA (Add to Home Screen on mobile, desktop install prompt)
+
+## Configuration
+
+| Env var | Default | Purpose |
+|---|---|---|
+| `PORT` | `8000` | HTTP port |
+| `JWT_SECRET` | `dev-secret-change-me` | **set a random value in production** |
+| `DB_PATH` | `./data/messenger.db` | SQLite file location |
+| `UPLOAD_DIR` | `./uploads` | where photos & avatars are stored (served at `/uploads/`) |
+
+For Railway: keep the volume mounted at `/app/data` — the Dockerfile already sets
+`DB_PATH=/app/data/messenger.db` and `UPLOAD_DIR=/app/data/uploads`, so both the
+database and uploaded files persist across redeploys.
 
 ## Quick start (Docker)
 
@@ -90,7 +109,10 @@ Open http://localhost:5173
 | GET | `/api/conversations` | conversation list with last message |
 | POST | `/api/conversations/dm` | `{username}` → open/find DM |
 | GET | `/api/conversations/{id}/messages?before=&limit=` | history |
-| WS | `/ws?token=` | realtime messages + presence |
+| POST | `/api/upload` | upload image (multipart, ≤5 MB) → `{url}` |
+| POST | `/api/me/avatar` | upload own avatar → `{user}` |
+| GET | `/api/stickers` | list available stickers |
+| WS | `/ws?token=` | realtime messages (text/image/sticker) + presence |
 
 ## Project layout
 
