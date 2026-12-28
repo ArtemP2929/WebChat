@@ -1,0 +1,15 @@
+services:
+  messenger:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      # change this to a long random string in production
+      JWT_SECRET: ${JWT_SECRET:-dev-secret-change-me}
+      DB_PATH: /app/data/messenger.db
+    volumes:
+      - messenger-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  messenger-data:
