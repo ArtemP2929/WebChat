@@ -25,7 +25,21 @@ UPLOAD_DIR = Path(os.environ.get("UPLOAD_DIR", BASE_DIR / "uploads"))
 STICKERS_DIR = BASE_DIR / "static" / "stickers"
 USERNAME_RE = re.compile(r"^[a-zA-Z0-9_]{3,20}$")
 ALLOWED_IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+ALLOWED_VOICE_EXT = {".webm", ".ogg", ".oga", ".opus", ".mp4", ".m4a", ".wav"}
+ALLOWED_VIDEO_EXT = {".webm", ".mp4", ".mov", ".m4v"}
+ALLOWED_FILE_EXT = {
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+    ".txt", ".md", ".csv", ".json", ".zip", ".rar", ".7z",
+    ".mp3", ".wav", ".png", ".jpg", ".jpeg", ".webp", ".gif",
+}
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB
+UPLOAD_KINDS = {
+    "image": ("images", ALLOWED_IMAGE_EXT, MAX_UPLOAD_BYTES),
+    "voice": ("voice", ALLOWED_VOICE_EXT, MAX_UPLOAD_BYTES),
+    "video": ("videos", ALLOWED_VIDEO_EXT, 50 * 1024 * 1024),  # 50 MB
+    "file": ("files", ALLOWED_FILE_EXT, 25 * 1024 * 1024),    # 25 MB
+}
+SHAPES = {"circle", "square", "heart", "triangle"}
 
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -92,6 +106,9 @@ def init_db():
         add_column("users", "avatar_url", "TEXT")
         add_column("messages", "kind", "TEXT NOT NULL DEFAULT 'text'")
         add_column("messages", "media_url", "TEXT")
+        add_column("messages", "shape", "TEXT")
+        add_column("messages", "file_name", "TEXT")
+        add_column("messages", "file_size", "INTEGER")
 
 
 # ---------- password hashing (PBKDF2-HMAC-SHA256, stdlib only) ----------
@@ -296,35 +313,86 @@ def search_users(q: str = Query(min_length=1), user_id: int = Depends(get_curren
 
 # ---------- uploads & stickers ----------
 
-async def save_upload(file: UploadFile, subdir: str) -> str:
+async def save_upload(file: UploadFile, kind: str) -> tuple[str, str]:
+    """Returns (public_url, stored_filename)."""
+    subdir, allowed_ext, max_bytes = UPLOAD_KINDS[kind]
     ext = Path(file.filename or "").suffix.lower()
-    if ext not in ALLOWED_IMAGE_EXT:
-        raise HTTPException(400, "Only PNG, JPG, WEBP or GIF images are allowed")
+    if ext not in allowed_ext:
+        raise HTTPException(400, f"File type {ext or '?'} is not allowed for {kind}")
     data = await file.read()
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(400, "File is too large (max 5 MB)")
+    if len(data) > max_bytes:
+        raise HTTPException(400, f"File is too large (max {max_bytes // (1024*1024)} MB)")
     if not data:
         raise HTTPException(400, "Empty file")
     target_dir = UPLOAD_DIR / subdir
     target_dir.mkdir(parents=True, exist_ok=True)
-    filename = f"{uuid.uuid4().hex}{ext}"
+    if kind == "file":
+        # keep the original name for friendly downloads: <uuid>__<name>
+        safe = re.sub(r"[^\w.\-() ]+", "_", Path(file.filename or "file").name)[:120]
+        filename = f"{uuid.uuid4().hex}__{safe}"
+    else:
+        filename = f"{uuid.uuid4().hex}{ext}"
     (target_dir / filename).write_bytes(data)
-    return f"/uploads/{subdir}/{filename}"
+    return f"/uploads/{subdir}/{filename}", filename
 
 
 @app.post("/api/upload")
-async def upload_image(file: UploadFile = File(...), user_id: int = Depends(get_current_user)):
-    url = await save_upload(file, "images")
+async def upload_file(kind: str = Query(default="image"), file: UploadFile = File(...),
+                      user_id: int = Depends(get_current_user)):
+    if kind not in UPLOAD_KINDS:
+        raise HTTPException(400, "Invalid upload kind")
+    url, _ = await save_upload(file, kind)
     return {"url": url}
 
 
 @app.post("/api/me/avatar")
 async def set_avatar(file: UploadFile = File(...), user_id: int = Depends(get_current_user)):
-    url = await save_upload(file, "avatars")
+    data = await file.read()
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in ALLOWED_IMAGE_EXT:
+        raise HTTPException(400, "Only PNG, JPG, WEBP or GIF images are allowed")
+    if len(data) > MAX_UPLOAD_BYTES or not data:
+        raise HTTPException(400, "Invalid file")
+    target_dir = UPLOAD_DIR / "avatars"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    filename = f"{uuid.uuid4().hex}{ext}"
+    (target_dir / filename).write_bytes(data)
+    url = f"/uploads/avatars/{filename}"
     with db() as conn:
         conn.execute("UPDATE users SET avatar_url=? WHERE id=?", (url, user_id))
         row = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
     return {"user": public_user(row)}
+
+
+@app.get("/api/users/{user_id}")
+def get_user_profile(user_id: int, me: int = Depends(get_current_user)):
+    with db() as conn:
+        row = conn.execute("SELECT id, username, avatar_url FROM users WHERE id=?", (user_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "User not found")
+    return {**public_user(row), "is_self": user_id == me}
+
+
+@app.get("/api/download")
+def download_file(u: str = Query(...), token: str = ""):
+    """Download a file from /uploads/files/ with Content-Disposition.
+    Accepts the JWT either via Authorization header or ?token= (for <a> links)."""
+    try:
+        jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALG])
+    except Exception:
+        raise HTTPException(401, "Invalid token")
+    prefix = "/uploads/files/"
+    if not u.startswith(prefix):
+        raise HTTPException(400, "Only files from the files storage can be downloaded here")
+    name = u[len(prefix):]
+    if "/" in name or "\\" in name or ".." in name:
+        raise HTTPException(400, "Invalid filename")
+    path = UPLOAD_DIR / "files" / name
+    if not path.is_file():
+        raise HTTPException(404, "File not found")
+    # stored names look like <uuid>__<original_name>; restore the original for download
+    download_name = name.split("__", 1)[1] if "__" in name else name
+    return FileResponse(path, filename=download_name)
 
 
 @app.get("/api/stickers")
@@ -416,10 +484,10 @@ def get_messages(conv_id: str, before: int = Query(default=0), limit: int = Quer
     with db() as conn:
         if not is_member(conn, conv_id, user_id):
             raise HTTPException(403, "Not a member")
+        msg_cols = "m.id, m.text, m.kind, m.media_url, m.shape, m.file_name, m.file_size, m.created_at, m.sender_id, u.username AS sender, u.avatar_url AS sender_avatar"
         if before:
             rows = conn.execute(
-                """SELECT m.id, m.text, m.kind, m.media_url, m.created_at, m.sender_id,
-                          u.username AS sender, u.avatar_url AS sender_avatar
+                f"""SELECT {msg_cols}
                    FROM messages m JOIN users u ON u.id=m.sender_id
                    WHERE m.conversation_id=? AND m.id < ?
                    ORDER BY m.id DESC LIMIT ?""",
@@ -427,8 +495,7 @@ def get_messages(conv_id: str, before: int = Query(default=0), limit: int = Quer
             ).fetchall()
         else:
             rows = conn.execute(
-                """SELECT m.id, m.text, m.kind, m.media_url, m.created_at, m.sender_id,
-                          u.username AS sender, u.avatar_url AS sender_avatar
+                f"""SELECT {msg_cols}
                    FROM messages m JOIN users u ON u.id=m.sender_id
                    WHERE m.conversation_id=?
                    ORDER BY m.id DESC LIMIT ?""",
@@ -461,33 +528,46 @@ async def websocket_endpoint(ws: WebSocket, token: str = ""):
             if not conv_id:
                 continue
             kind = data.get("kind") or "text"
-            if kind not in ("text", "image", "sticker"):
+            if kind not in ("text", "image", "sticker", "voice", "video", "file"):
                 continue
             text = (data.get("text") or "").strip()
             media = (data.get("media") or "").strip()
+            shape = data.get("shape") if data.get("shape") in SHAPES else None
+            file_name = (data.get("file_name") or "").strip()[:200] or None
+            try:
+                file_size = int(data.get("file_size") or 0) or None
+            except (TypeError, ValueError):
+                file_size = None
             if kind == "text":
                 if not text or len(text) > 2000:
                     continue
                 media = None
-            elif kind == "image":
-                if not media.startswith("/uploads/") or len(media) > 300:
-                    continue
-                text = ""
-            else:  # sticker
+                shape = file_name = file_size = None
+            elif kind == "sticker":
                 if not media.startswith("/stickers/") or len(media) > 300:
                     continue
                 text = ""
+                shape = file_name = file_size = None
+            else:
+                expected = {"image": "/uploads/images/", "voice": "/uploads/voice/",
+                            "video": "/uploads/videos/", "file": "/uploads/files/"}[kind]
+                if not media.startswith(expected) or len(media) > 400:
+                    continue
+                text = ""
+                if kind != "video":
+                    shape = None
             with db() as conn:
                 if not is_member(conn, conv_id, user_id):
                     continue
                 cur = conn.execute(
-                    """INSERT INTO messages (conversation_id, sender_id, text, kind, media_url, created_at)
-                       VALUES (?,?,?,?,?,?)""",
-                    (conv_id, user_id, text, kind, media, int(time.time())),
+                    """INSERT INTO messages (conversation_id, sender_id, text, kind, media_url,
+                                             shape, file_name, file_size, created_at)
+                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (conv_id, user_id, text, kind, media, shape, file_name, file_size, int(time.time())),
                 )
                 row = conn.execute(
-                    """SELECT m.id, m.text, m.kind, m.media_url, m.created_at, m.sender_id,
-                              u.username AS sender, u.avatar_url AS sender_avatar
+                    """SELECT m.id, m.text, m.kind, m.media_url, m.shape, m.file_name, m.file_size,
+                              m.created_at, m.sender_id, u.username AS sender, u.avatar_url AS sender_avatar
                        FROM messages m JOIN users u ON u.id=m.sender_id WHERE m.id=?""",
                     (cur.lastrowid,),
                 ).fetchone()

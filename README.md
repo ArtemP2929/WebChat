@@ -18,11 +18,21 @@ Telegram-Web-style dark UI, works on desktop and mobile, installable as an app.
 - Instant delivery over WebSockets, full message history in SQLite
 - Online presence indicators
 - **Photo messages** — PNG/JPG/WEBP/GIF up to 5 MB, with preview before sending
-- **Avatars** — tap your avatar in the sidebar to upload one (PNG/JPG/WEBP/GIF)
+- **Avatars & profiles** — tap your avatar → profile modal (change photo, online
+  status); click any avatar → full-size lightbox with initials fallback
+- **Voice messages** — MediaRecorder (webm/opus, mp4 fallback), timer,
+  cancel/send preview, native audio player in chat
+- **Video circles** — camera recording with shape masks: circle / square /
+  heart / triangle (SVG clipPath + CSS clip-path), shape stored per message
+- **File messages** — PDF/DOCX/XLSX/TXT/ZIP/etc. up to 25 MB, file card with
+  name/size and authenticated download (`Content-Disposition: attachment`)
 - **Stickers** — smiley button opens a sticker grid; add your own PNG/WEBP files
   to `static/stickers/` and they appear automatically (served at `/stickers/`)
 - **Notifications** — browser Notification API + sound + unread counter in the
   tab title while the tab is hidden
+- **Reliable realtime** — WS ping keepalive (25 s) for proxies, automatic
+  resync of conversations + open-chat history on every (re)connect, all
+  messages persisted in SQLite
 - Installable PWA (Add to Home Screen on mobile, desktop install prompt)
 
 ## Configuration
@@ -32,7 +42,26 @@ Telegram-Web-style dark UI, works on desktop and mobile, installable as an app.
 | `PORT` | `8000` | HTTP port |
 | `JWT_SECRET` | `dev-secret-change-me` | **set a random value in production** |
 | `DB_PATH` | `./data/messenger.db` | SQLite file location |
-| `UPLOAD_DIR` | `./uploads` | where photos & avatars are stored (served at `/uploads/`) |
+| `UPLOAD_DIR` | `./uploads` | where uploads are stored (served at `/uploads/`): `images/`, `voice/`, `videos/`, `files/`, `avatars/` |
+
+Upload limits: images & voice 5 MB, video 50 MB, files 25 MB.
+Allowed file extensions are whitelisted both client- and server-side
+(`UPLOAD_KINDS` in `backend/main.py`).
+
+## Railway deploy checklist
+
+1. New Project → Deploy from GitHub repo → `ArtemP2929/WebChat` (Dockerfile auto-detected).
+2. Variables: `JWT_SECRET` = long random string (`python -c "import secrets; print(secrets.token_hex(32))"`).
+   `DB_PATH` and `UPLOAD_DIR` are already set to `/app/data/...` in the Dockerfile.
+3. Volume mounted at `/app/data` — persists SQLite **and** all uploads
+   (photos, voice, videos, files, avatars).
+4. Open the `*.up.railway.app` URL — HTTPS is automatic, so the frontend uses `wss://`.
+5. Verify: register two accounts → DM → send text/photo/voice/video-circle/file →
+   reload page → history intact. WS ping keeps the socket alive through Railway's proxy.
+
+> Note: voice/video recording requires camera/microphone permission — browsers
+> prompt on first use; on plain-HTTP origins getUserMedia is blocked, so always
+> use the HTTPS Railway URL (or localhost) for those features.
 
 For Railway: keep the volume mounted at `/app/data` — the Dockerfile already sets
 `DB_PATH=/app/data/messenger.db` and `UPLOAD_DIR=/app/data/uploads`, so both the
@@ -109,10 +138,12 @@ Open http://localhost:5173
 | GET | `/api/conversations` | conversation list with last message |
 | POST | `/api/conversations/dm` | `{username}` → open/find DM |
 | GET | `/api/conversations/{id}/messages?before=&limit=` | history |
-| POST | `/api/upload` | upload image (multipart, ≤5 MB) → `{url}` |
+| POST | `/api/upload?kind=image|voice|video|file` | upload media (multipart) → `{url}` |
 | POST | `/api/me/avatar` | upload own avatar → `{user}` |
+| GET | `/api/users/{id}` | public profile (username, avatar) |
+| GET | `/api/download?u=/uploads/files/...&token=JWT` | file download w/ `Content-Disposition` |
 | GET | `/api/stickers` | list available stickers |
-| WS | `/ws?token=` | realtime messages (text/image/sticker) + presence |
+| WS | `/ws?token=` | realtime messages (text/image/sticker/voice/video/file) + presence; accepts `{type:'ping'}` keepalive |
 
 ## Project layout
 
