@@ -144,7 +144,6 @@ def init_db():
                 created_at BIGINT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, id);
-            CREATE INDEX IF NOT EXISTS idx_messages_pinned ON messages(conversation_id) WHERE pinned;
 
             CREATE TABLE IF NOT EXISTS reactions (
                 message_id BIGINT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
@@ -164,13 +163,25 @@ def init_db():
         for stmt in [
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS display_name TEXT",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS bio TEXT",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT",
             "ALTER TABLE messages ADD COLUMN IF NOT EXISTS reply_to_id BIGINT",
             "ALTER TABLE messages ADD COLUMN IF NOT EXISTS edited BOOLEAN NOT NULL DEFAULT FALSE",
             "ALTER TABLE messages ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE",
             "ALTER TABLE messages ADD COLUMN IF NOT EXISTS forwarded_from TEXT",
+            "ALTER TABLE messages ADD COLUMN IF NOT EXISTS shape TEXT",
+            "ALTER TABLE messages ADD COLUMN IF NOT EXISTS file_name TEXT",
+            "ALTER TABLE messages ADD COLUMN IF NOT EXISTS file_size BIGINT",
+            "ALTER TABLE messages ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'text'",
+            "ALTER TABLE messages ADD COLUMN IF NOT EXISTS media_url TEXT",
             "ALTER TABLE members ADD COLUMN IF NOT EXISTS last_read_id BIGINT NOT NULL DEFAULT 0",
         ]:
             conn.execute(stmt)
+        # Indexes that depend on possibly-new columns must be created AFTER
+        # all ALTER TABLE ... ADD COLUMN IF NOT EXISTS statements above.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_pinned "
+            "ON messages(conversation_id) WHERE pinned"
+        )
         conn.execute(
             "INSERT INTO conversations (id, type, created_at) VALUES ('general','general',%s) "
             "ON CONFLICT (id) DO NOTHING",
