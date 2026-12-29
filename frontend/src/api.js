@@ -1,5 +1,5 @@
-const TOKEN_KEY = 'messenger_token'
-const USER_KEY = 'messenger_user'
+const TOKEN_KEY = 'webchat_token'
+const USER_KEY = 'webchat_user'
 
 export const getToken = () => localStorage.getItem(TOKEN_KEY)
 export const getUser = () => {
@@ -12,6 +12,15 @@ export const setSession = (token, user) => {
 export const clearSession = () => {
   localStorage.removeItem(TOKEN_KEY)
   localStorage.removeItem(USER_KEY)
+}
+export const patchUser = (patch) => {
+  const u = getUser()
+  if (u) {
+    const next = { ...u, ...patch }
+    localStorage.setItem(USER_KEY, JSON.stringify(next))
+    return next
+  }
+  return null
 }
 
 export async function api(path, { method = 'GET', body } = {}) {
@@ -55,12 +64,13 @@ export async function uploadFile(path, file) {
   return res.json()
 }
 
-export function connectWS(onMessage, onOpen) {
+export function connectWS(onMessage, onOpen, onClose) {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws'
   const ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(getToken() || '')}`)
   ws.onmessage = (e) => {
     try { onMessage(JSON.parse(e.data)) } catch {}
   }
   ws.onopen = () => onOpen?.()
+  if (onClose) ws.onclose = onClose
   return ws
 }

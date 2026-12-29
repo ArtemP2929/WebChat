@@ -61,7 +61,7 @@ async def main():
         await wa.send(json.dumps({"type": "send", "conv_id": conv_id, "text": "hello bob!"}))
         msg = await recv_msg(wb, "hello bob!")
         assert msg["type"] == "message" and msg["conv_id"] == conv_id, msg
-        assert msg["message"]["text"] == "hello bob!" and msg["message"]["sender"] == "alice_e2e"
+        assert msg["message"]["text"] == "hello bob!" and msg["message"]["sender_username"] == "alice_e2e"
         print("bob received:", msg["message"])
 
         # bob replies to alice

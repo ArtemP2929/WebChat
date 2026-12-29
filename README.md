@@ -1,40 +1,42 @@
-# Realtime Messenger
+# WebChat
 
-A real-time web messenger (PWA) for live conversations between people.
-Telegram-Web-style dark UI, works on desktop and mobile, installable as an app.
+A Telegram Web (K/A)-style real-time messenger PWA. Dark theme, three-pane
+layout, groups, Saved Messages, reactions, replies, pins, read receipts,
+voice/video-circle/file messages, installable on desktop and mobile.
 
 ## Stack
 
 - **Backend:** FastAPI + WebSockets, **PostgreSQL** (via `DATABASE_URL`)
 - **Frontend:** React + Vite + Tailwind CSS, PWA (manifest + service worker)
-- **Auth:** PBKDF2-HMAC-SHA256 password hashing, JWT tokens (30 days)
+- **Auth:** PBKDF2-HMAC-SHA256 password hashing, JWT + DB-backed sessions
 - **Deploy:** single `Dockerfile` / `docker-compose.yml` (app + Postgres), one port (8000)
 
 ## Features
 
-- Register / login with username + password
-- Shared **General chat** for everyone
-- Private **1-on-1 dialogs** — find users by login in the sidebar search
-- Instant delivery over WebSockets, full message history in **PostgreSQL**
-  (tables auto-created at startup via `CREATE TABLE IF NOT EXISTS`)
-- Online presence indicators
-- **Photo messages** — PNG/JPG/WEBP/GIF up to 5 MB, with preview before sending
-- **Avatars & profiles** — tap your avatar → profile modal (change photo, online
-  status); click any avatar → full-size lightbox with initials fallback
-- **Voice messages** — MediaRecorder (webm/opus, mp4 fallback), timer,
-  cancel/send preview, native audio player in chat
-- **Video circles** — camera recording with shape masks: circle / square /
-  heart / triangle (SVG clipPath + CSS clip-path), shape stored per message
-- **File messages** — PDF/DOCX/XLSX/TXT/ZIP/etc. up to 25 MB, file card with
-  name/size and authenticated download (`Content-Disposition: attachment`)
-- **Stickers** — smiley button opens a sticker grid; add your own PNG/WEBP files
-  to `static/stickers/` and they appear automatically (served at `/stickers/`)
-- **Notifications** — browser Notification API + sound + unread counter in the
-  tab title while the tab is hidden
-- **Reliable realtime** — WS ping keepalive (25 s) for proxies, automatic
-  resync of conversations + open-chat history on every (re)connect, all
-  messages persisted in SQLite
-- Installable PWA (Add to Home Screen on mobile, desktop install prompt)
+- Register / login with `@username` + password; sessions persist in Postgres
+  (survive redeploys and page reloads)
+- **General chat** for everyone, private **DMs**, **group chats**, and
+  **Saved Messages** (personal cloud — forward anything to yourself)
+- Telegram-style UI: sidebar with search + unread badges + online dots,
+  chat header with "typing…" / "online" status, patterned chat background,
+  floating date separators, message bubbles with tails, right profile panel
+  with media tabs (Photos / Videos / Files / Voice)
+- **Message actions** (right-click / long-press): Reply (quote preview),
+  Edit ("edited" mark), Copy, Forward, Pin/Unpin (📌 bar on top),
+  Delete for me / for everyone, quick emoji reactions under the bubble
+- **Read receipts** — ✓ sent / ✓✓ read (per-member `last_read_id` in Postgres)
+- **Typing indicator** — "X is typing…" / "X is recording…" over WS
+- **Media:** photos with lightbox, voice messages (MediaRecorder, waveform
+  player, 1x/1.5x/2x speed), video circles with shape masks
+  (circle/square/heart/triangle), stickers (`static/stickers/`), files with
+  download cards
+- **Profiles:** edit name/username/bio/avatar; view any user's profile
+- **Notifications:** browser Notification API + sound + unread counter in
+  the tab title while hidden
+- **Reliable realtime:** WS ping keepalive (25 s) for proxies, automatic
+  resync of conversations + open-chat history on every (re)connect
+- All data in PostgreSQL (users, sessions, conversations, members, messages,
+  reactions, deletions, read positions); uploads on disk in `UPLOAD_DIR`
 
 ## Configuration
 
@@ -42,62 +44,54 @@ Telegram-Web-style dark UI, works on desktop and mobile, installable as an app.
 |---|---|---|
 | `PORT` | `8000` | HTTP port |
 | `JWT_SECRET` | `dev-secret-change-me` | **set a random value in production** |
-| `DATABASE_URL` | — (required) | PostgreSQL connection string, e.g. `postgresql://user:pass@host:5432/db` |
-| `UPLOAD_DIR` | `./uploads` | where uploads are stored (served at `/uploads/`): `images/`, `voice/`, `videos/`, `files/`, `avatars/` |
+| `DATABASE_URL` | — (required) | PostgreSQL connection string |
+| `UPLOAD_DIR` | `./uploads` | uploads root (served at `/uploads/`): `images/`, `voice/`, `videos/`, `files/`, `avatars/` |
 
-Upload limits: images & voice 5 MB, video 50 MB, files 25 MB.
-Allowed file extensions are whitelisted both client- and server-side
-(`UPLOAD_KINDS` in `backend/main.py`).
+Tables are auto-created/updated at startup (`CREATE TABLE IF NOT EXISTS` +
+`ALTER TABLE … ADD COLUMN IF NOT EXISTS`). Upload limits: images & voice
+5 MB, video 50 MB, files 25 MB — whitelisted client- and server-side.
 
 ## Railway deploy checklist
 
-1. New Project → **+ New** → **Database → PostgreSQL** (Railway creates it and
-   injects `DATABASE_URL` into services that reference it).
+1. New Project → **+ New** → **Database → PostgreSQL**.
 2. Deploy from GitHub repo → `ArtemP2929/WebChat` (Dockerfile auto-detected).
 3. Variables: `JWT_SECRET` = long random string
    (`python -c "import secrets; print(secrets.token_hex(32))"`),
    `DATABASE_URL` = `${{Postgres.DATABASE_URL}}`.
    `UPLOAD_DIR=/app/data/uploads` is already set in the Dockerfile.
-4. Volume mounted at `/app/data` — persists uploaded files (photos, voice,
-   videos, files, avatars). The DB lives in the Postgres plugin volume.
-4. Open the `*.up.railway.app` URL — HTTPS is automatic, so the frontend uses `wss://`.
-5. Verify: register two accounts → DM → send text/photo/voice/video-circle/file →
-   reload page → history intact. WS ping keeps the socket alive through Railway's proxy.
+4. Volume mounted at `/app/data` — persists uploaded files. The DB lives in
+   the Postgres plugin.
+5. Open the `*.up.railway.app` URL — HTTPS is automatic → `wss://` works.
+6. Verify: register two accounts → DM → text/photo/voice/video-circle/file →
+   reply/react/pin → reload → history intact.
 
-> Note: voice/video recording requires camera/microphone permission — browsers
-> prompt on first use; on plain-HTTP origins getUserMedia is blocked, so always
-> use the HTTPS Railway URL (or localhost) for those features.
+> Voice/video recording needs camera/mic permission — browsers only allow
+> `getUserMedia` on HTTPS or localhost, so always use the Railway URL
+> (or localhost) for those features.
 
-For Railway: the volume mounted at `/app/data` persists all uploads
-(`UPLOAD_DIR=/app/data/uploads` is preset in the Dockerfile). The database lives
-in the **Railway Postgres plugin** — its `DATABASE_URL` is injected automatically
-when you reference it (`DATABASE_URL=${{Postgres.DATABASE_URL}}`).
+## Verify tables were created
 
-## Quick start (Docker)
+After deploy, in the Railway Postgres plugin → **Data** tab, or via `psql`:
 
-```bash
-docker compose up --build
-```
-
-Open http://localhost:8000
-
-Set a real secret before exposing to the internet:
-
-```bash
-JWT_SECRET=$(openssl rand -hex 32) docker compose up --build
+```sql
+\dt
+-- users, sessions, conversations, members, messages, reactions,
+-- message_deletions
+SELECT count(*) FROM users;
+SELECT id, type, title FROM conversations;
 ```
 
 ## Local development
 
-Backend:
+Backend (needs `DATABASE_URL`):
 
 ```bash
 cd backend
 pip install -r requirements.txt
-uvicorn main:app --reload --port 8000
+DATABASE_URL=postgresql://user:pass@localhost:5432/webchat uvicorn main:app --reload --port 8000
 ```
 
-Frontend (dev server with API/WS proxy to :8000):
+Frontend dev server (proxies API/WS to :8000):
 
 ```bash
 cd frontend
@@ -105,58 +99,71 @@ npm install
 npm run dev
 ```
 
-Open http://localhost:5173
+## E2E tests
 
-## Deploy for free
+```bash
+cd backend
+python e2e_test.py    # auth, DM, general, history
+python e2e_test2.py   # uploads, avatars, stickers
+python e2e_test3.py   # voice/video+shape/files/download/profiles
+python e2e_test4.py   # v2: replies, edit, reactions, pins, reads, typing,
+                      #     forward, saved, groups, deletes
+```
 
-### Railway
+All hit `http://localhost:8000` and require the backend running with a
+reachable `DATABASE_URL`.
 
-1. Push this repo to GitHub.
-2. railway.app → **New Project → Deploy from GitHub repo** → pick the repo.
-3. Railway detects the `Dockerfile` automatically.
-4. Add env var `JWT_SECRET` = a long random string (Project → Variables).
-5. Add a volume mounted at `/app/data` (Project → Settings → Volumes) so the SQLite DB survives redeploys.
-6. Open the generated `*.up.railway.app` URL — done.
+## Docker
 
-### Render
-
-1. Push this repo to GitHub.
-2. render.com → **New → Web Service** → connect repo.
-3. Build command: leave empty (Docker detected automatically) or `docker build -t app .`
-4. Start command: leave empty (uses Dockerfile `CMD`).
-5. Add env var `JWT_SECRET` (Environment → Add Environment Variable).
-   Note: Render's free tier filesystem is ephemeral — the DB resets on redeploy.
-   For persistence, upgrade to a paid disk or accept resets.
-6. Deploy → open the `*.onrender.com` URL.
-
-> On both platforms WebSockets work out of the box — no extra config needed.
-> If you put the app behind a reverse proxy yourself, enable WebSocket upgrade
-> support (Render/Railway handle it automatically).
+```bash
+docker compose up --build   # app + postgres:16, http://localhost:8000
+```
 
 ## API overview
 
 | Method | Path | Description |
 |---|---|---|
-| POST | `/api/register` | `{username, password}` → `{token, user}` |
-| POST | `/api/login` | same |
-| GET | `/api/me` | current user (Bearer token) |
-| GET | `/api/users/search?q=` | find users for DM |
-| GET | `/api/conversations` | conversation list with last message |
-| POST | `/api/conversations/dm` | `{username}` → open/find DM |
-| GET | `/api/conversations/{id}/messages?before=&limit=` | history |
-| POST | `/api/upload?kind=image|voice|video|file` | upload media (multipart) → `{url}` |
-| POST | `/api/me/avatar` | upload own avatar → `{user}` |
-| GET | `/api/users/{id}` | public profile (username, avatar) |
-| GET | `/api/download?u=/uploads/files/...&token=JWT` | file download w/ `Content-Disposition` |
-| GET | `/api/stickers` | list available stickers |
-| WS | `/ws?token=` | realtime messages (text/image/sticker/voice/video/file) + presence; accepts `{type:'ping'}` keepalive |
+| POST | `/api/register` `/api/login` | `{username, password}` → `{token, user}` |
+| POST | `/api/logout` | revoke session |
+| GET/PATCH | `/api/me` | profile read / update (name, username, bio) |
+| POST/DELETE | `/api/me/avatar` | set / remove avatar |
+| GET | `/api/users` | all users (group picker) |
+| GET | `/api/users/search?q=` | find users |
+| GET | `/api/users/{id}` | public profile |
+| GET | `/api/conversations` | chat list w/ unread, last msg, peer read |
+| POST | `/api/conversations/dm` | `{username}` → DM id |
+| POST | `/api/conversations/group` | `{title, member_ids}` → group id |
+| GET | `/api/conversations/{id}/messages?before=&limit=&q=` | history / search |
+| POST | `/api/conversations/{id}/read` | mark read (also via WS `{type:'read'}`) |
+| GET | `/api/conversations/{id}/media?kind=` | media tab items |
+| POST | `/api/upload?kind=image\|voice\|video\|file` | upload → `{url}` |
+| POST | `/api/messages/{id}/react` | `{emoji}` toggle reaction |
+| POST | `/api/messages/{id}/edit` | `{text}` (own text msgs) |
+| DELETE | `/api/messages/{id}?scope=me\|all` | delete |
+| POST | `/api/messages/{id}/forward` | `{conv_id}` |
+| POST | `/api/messages/{id}/pin` | `{pinned}` |
+| GET | `/api/download?u=&token=` | file download |
+| GET | `/api/stickers` | sticker list |
+| WS | `/ws?token=` | realtime: `send`, `typing`, `read`, `ping` |
+
+WS client→server frames: `{type:'send', conv_id, kind, text, media, shape,
+file_name, file_size, reply_to}`, `{type:'typing', conv_id}`,
+`{type:'read', conv_id}`, `{type:'ping'}`.
+Server→client: `message`, `msg_update`, `msg_deleted`, `read`, `typing`,
+`presence`.
 
 ## Project layout
 
 ```
-backend/main.py        FastAPI app: auth, REST, WebSocket, SQLite
-backend/requirements.txt
-frontend/              React + Vite + Tailwind PWA source
+backend/main.py        FastAPI app: auth, REST, WebSocket, Postgres
+backend/e2e_test*.py   end-to-end suites
+frontend/src/          React + Vite + Tailwind PWA
+  App.jsx              state, WS, notifications, routing
+  components/          Sidebar, ChatArea, Composer, MessageBubble,
+                       ContextMenu, RightPanel, SettingsModal, GroupModal,
+                       EmojiStickerPanel, VoicePlayer, RecorderOverlay,
+                       Lightbox, AuthScreen, ui.jsx
+static/stickers/       sticker PNG/WEBP pack (add your own files)
 Dockerfile             multi-stage: node build → python slim serve
-docker-compose.yml     one-command local run
+docker-compose.yml     app + postgres:16
 ```
