@@ -5,17 +5,18 @@ Telegram-Web-style dark UI, works on desktop and mobile, installable as an app.
 
 ## Stack
 
-- **Backend:** FastAPI + WebSockets, SQLite (zero external services)
+- **Backend:** FastAPI + WebSockets, **PostgreSQL** (via `DATABASE_URL`)
 - **Frontend:** React + Vite + Tailwind CSS, PWA (manifest + service worker)
 - **Auth:** PBKDF2-HMAC-SHA256 password hashing, JWT tokens (30 days)
-- **Deploy:** single `Dockerfile` / `docker-compose.yml`, one port (8000)
+- **Deploy:** single `Dockerfile` / `docker-compose.yml` (app + Postgres), one port (8000)
 
 ## Features
 
 - Register / login with username + password
 - Shared **General chat** for everyone
 - Private **1-on-1 dialogs** — find users by login in the sidebar search
-- Instant delivery over WebSockets, full message history in SQLite
+- Instant delivery over WebSockets, full message history in **PostgreSQL**
+  (tables auto-created at startup via `CREATE TABLE IF NOT EXISTS`)
 - Online presence indicators
 - **Photo messages** — PNG/JPG/WEBP/GIF up to 5 MB, with preview before sending
 - **Avatars & profiles** — tap your avatar → profile modal (change photo, online
@@ -41,7 +42,7 @@ Telegram-Web-style dark UI, works on desktop and mobile, installable as an app.
 |---|---|---|
 | `PORT` | `8000` | HTTP port |
 | `JWT_SECRET` | `dev-secret-change-me` | **set a random value in production** |
-| `DB_PATH` | `./data/messenger.db` | SQLite file location |
+| `DATABASE_URL` | — (required) | PostgreSQL connection string, e.g. `postgresql://user:pass@host:5432/db` |
 | `UPLOAD_DIR` | `./uploads` | where uploads are stored (served at `/uploads/`): `images/`, `voice/`, `videos/`, `files/`, `avatars/` |
 
 Upload limits: images & voice 5 MB, video 50 MB, files 25 MB.
@@ -50,11 +51,15 @@ Allowed file extensions are whitelisted both client- and server-side
 
 ## Railway deploy checklist
 
-1. New Project → Deploy from GitHub repo → `ArtemP2929/WebChat` (Dockerfile auto-detected).
-2. Variables: `JWT_SECRET` = long random string (`python -c "import secrets; print(secrets.token_hex(32))"`).
-   `DB_PATH` and `UPLOAD_DIR` are already set to `/app/data/...` in the Dockerfile.
-3. Volume mounted at `/app/data` — persists SQLite **and** all uploads
-   (photos, voice, videos, files, avatars).
+1. New Project → **+ New** → **Database → PostgreSQL** (Railway creates it and
+   injects `DATABASE_URL` into services that reference it).
+2. Deploy from GitHub repo → `ArtemP2929/WebChat` (Dockerfile auto-detected).
+3. Variables: `JWT_SECRET` = long random string
+   (`python -c "import secrets; print(secrets.token_hex(32))"`),
+   `DATABASE_URL` = `${{Postgres.DATABASE_URL}}`.
+   `UPLOAD_DIR=/app/data/uploads` is already set in the Dockerfile.
+4. Volume mounted at `/app/data` — persists uploaded files (photos, voice,
+   videos, files, avatars). The DB lives in the Postgres plugin volume.
 4. Open the `*.up.railway.app` URL — HTTPS is automatic, so the frontend uses `wss://`.
 5. Verify: register two accounts → DM → send text/photo/voice/video-circle/file →
    reload page → history intact. WS ping keeps the socket alive through Railway's proxy.
@@ -63,9 +68,10 @@ Allowed file extensions are whitelisted both client- and server-side
 > prompt on first use; on plain-HTTP origins getUserMedia is blocked, so always
 > use the HTTPS Railway URL (or localhost) for those features.
 
-For Railway: keep the volume mounted at `/app/data` — the Dockerfile already sets
-`DB_PATH=/app/data/messenger.db` and `UPLOAD_DIR=/app/data/uploads`, so both the
-database and uploaded files persist across redeploys.
+For Railway: the volume mounted at `/app/data` persists all uploads
+(`UPLOAD_DIR=/app/data/uploads` is preset in the Dockerfile). The database lives
+in the **Railway Postgres plugin** — its `DATABASE_URL` is injected automatically
+when you reference it (`DATABASE_URL=${{Postgres.DATABASE_URL}}`).
 
 ## Quick start (Docker)
 

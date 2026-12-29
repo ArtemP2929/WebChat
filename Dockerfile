@@ -18,7 +18,6 @@ COPY static/ static/
 COPY --from=frontend /app/frontend/dist frontend/dist
 
 ENV PORT=8000 \
-    DB_PATH=/app/data/messenger.db \
     UPLOAD_DIR=/app/data/uploads
 RUN mkdir -p /app/data
 

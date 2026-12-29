@@ -2,13 +2,14 @@ import hashlib
 import hmac
 import os
 import re
-import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
 import jwt
+import psycopg2
+import psycopg2.extras
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -16,7 +17,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DB_PATH = Path(os.environ.get("DB_PATH", BASE_DIR / "data" / "messenger.db"))
+DATABASE_URL = os.environ.get("DATABASE_URL")
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL is not set — PostgreSQL connection string is required")
 JWT_SECRET = os.environ.get("JWT_SECRET", "dev-secret-change-me")
 JWT_ALG = "HS256"
 TOKEN_TTL = 60 * 60 * 24 * 30  # 30 days
@@ -41,39 +44,62 @@ UPLOAD_KINDS = {
 }
 SHAPES = {"circle", "square", "heart", "triangle"}
 
-DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 (UPLOAD_DIR / "avatars").mkdir(parents=True, exist_ok=True)
 STICKERS_DIR.mkdir(parents=True, exist_ok=True)
 
 
+class _Cursor:
+    """Thin wrapper so conn.execute(...).fetchone() works like sqlite3."""
+
+    def __init__(self, cur):
+        self._cur = cur
+
+    def execute(self, sql, params=None):
+        self._cur.execute(sql, params if params is not None else ())
+        return self
+
+    def fetchone(self):
+        return self._cur.fetchone()
+
+    def fetchall(self):
+        return self._cur.fetchall()
+
+    def __getattr__(self, name):
+        return getattr(self._cur, name)
+
+
 @contextmanager
 def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
+    conn = psycopg2.connect(DATABASE_URL)
     try:
-        yield conn
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            yield _Cursor(cur)
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
 
 def init_db():
     with db() as conn:
-        conn.executescript(
+        conn.execute(
             """
             CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                id SERIAL PRIMARY KEY,
+                username TEXT NOT NULL,
                 password_hash TEXT NOT NULL,
-                created_at INTEGER NOT NULL
+                avatar_url TEXT,
+                created_at BIGINT NOT NULL
             );
+            CREATE UNIQUE INDEX IF NOT EXISTS users_username_lower
+                ON users (LOWER(username));
             CREATE TABLE IF NOT EXISTS conversations (
                 id TEXT PRIMARY KEY,
                 type TEXT NOT NULL CHECK (type IN ('general','dm')),
-                created_at INTEGER NOT NULL
+                created_at BIGINT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS members (
                 conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -81,34 +107,36 @@ def init_db():
                 PRIMARY KEY (conversation_id, user_id)
             );
             CREATE TABLE IF NOT EXISTS messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id BIGSERIAL PRIMARY KEY,
                 conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
                 sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                text TEXT NOT NULL,
-                created_at INTEGER NOT NULL
+                text TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT 'text',
+                media_url TEXT,
+                shape TEXT,
+                file_name TEXT,
+                file_size BIGINT,
+                created_at BIGINT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, id);
             """
         )
+        # lightweight migrations for columns added after the first release
+        for stmt in [
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT",
+            "ALTER TABLE messages ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'text'",
+            "ALTER TABLE messages ADD COLUMN IF NOT EXISTS media_url TEXT",
+            "ALTER TABLE messages ADD COLUMN IF NOT EXISTS shape TEXT",
+            "ALTER TABLE messages ADD COLUMN IF NOT EXISTS file_name TEXT",
+            "ALTER TABLE messages ADD COLUMN IF NOT EXISTS file_size BIGINT",
+        ]:
+            conn.execute(stmt)
         # ensure the single general conversation exists
-        row = conn.execute("SELECT id FROM conversations WHERE type='general' LIMIT 1").fetchone()
-        if not row:
-            conn.execute(
-                "INSERT INTO conversations (id, type, created_at) VALUES ('general', 'general', ?)",
-                (int(time.time()),),
-            )
-        # lightweight migrations for existing databases
-        def add_column(table: str, column: str, ddl: str):
-            cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
-            if column not in cols:
-                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
-
-        add_column("users", "avatar_url", "TEXT")
-        add_column("messages", "kind", "TEXT NOT NULL DEFAULT 'text'")
-        add_column("messages", "media_url", "TEXT")
-        add_column("messages", "shape", "TEXT")
-        add_column("messages", "file_name", "TEXT")
-        add_column("messages", "file_size", "INTEGER")
+        conn.execute(
+            "INSERT INTO conversations (id, type, created_at) VALUES ('general','general',%s) "
+            "ON CONFLICT (id) DO NOTHING",
+            (int(time.time()),),
+        )
 
 
 # ---------- password hashing (PBKDF2-HMAC-SHA256, stdlib only) ----------
@@ -149,7 +177,6 @@ def get_current_user(authorization: str = Header(default="")) -> int:
 class ConnectionManager:
     def __init__(self):
         self.connections: dict[int, set[WebSocket]] = {}
-        self.loop = None
 
     async def connect(self, ws: WebSocket, user_id: int):
         await ws.accept()
@@ -187,7 +214,7 @@ class ConnectionManager:
     async def broadcast_new_message(self, conv_id: str, message: dict, sender_id: int):
         with db() as conn:
             rows = conn.execute(
-                "SELECT user_id FROM members WHERE conversation_id=?", (conv_id,)
+                "SELECT user_id FROM members WHERE conversation_id=%s", (conv_id,)
             ).fetchall()
         member_ids = {r["user_id"] for r in rows}
         if conv_id == "general":
@@ -225,18 +252,13 @@ class NewDMIn(BaseModel):
     username: str
 
 
-class SendIn(BaseModel):
-    text: str
-
-
 # ---------- helpers ----------
 
 def public_user(row) -> dict:
-    keys = set(row.keys()) if hasattr(row, "keys") else set()
     return {
         "id": row["id"],
         "username": row["username"],
-        "avatar_url": row["avatar_url"] if "avatar_url" in keys else None,
+        "avatar_url": row.get("avatar_url"),
     }
 
 
@@ -244,17 +266,23 @@ def is_member(conn, conv_id: str, user_id: int) -> bool:
     if conv_id == "general":
         return True
     return conn.execute(
-        "SELECT 1 FROM members WHERE conversation_id=? AND user_id=?", (conv_id, user_id)
+        "SELECT 1 FROM members WHERE conversation_id=%s AND user_id=%s", (conv_id, user_id)
     ).fetchone() is not None
 
 
 def conv_other_user(conn, conv_id: str, me_id: int) -> dict | None:
     row = conn.execute(
         """SELECT u.id, u.username, u.avatar_url FROM members m JOIN users u ON u.id=m.user_id
-           WHERE m.conversation_id=? AND m.user_id!=?""",
+           WHERE m.conversation_id=%s AND m.user_id!=%s""",
         (conv_id, me_id),
     ).fetchone()
     return dict(row) if row else None
+
+
+def find_user_by_name(conn, username: str):
+    return conn.execute(
+        "SELECT * FROM users WHERE LOWER(username)=LOWER(%s)", (username,)
+    ).fetchone()
 
 
 # ---------- auth routes ----------
@@ -267,35 +295,37 @@ def register(body: RegisterIn):
     if len(body.password) < 4:
         raise HTTPException(400, "Password must be at least 4 characters")
     with db() as conn:
-        if conn.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
+        if find_user_by_name(conn, username):
             raise HTTPException(409, "Username already taken")
-        cur = conn.execute(
-            "INSERT INTO users (username, password_hash, created_at) VALUES (?,?,?)",
+        row = conn.execute(
+            "INSERT INTO users (username, password_hash, created_at) VALUES (%s,%s,%s) RETURNING *",
             (username, hash_password(body.password), int(time.time())),
+        ).fetchone()
+        uid = row["id"]
+        conn.execute(
+            "INSERT INTO members (conversation_id, user_id) VALUES ('general', %s) ON CONFLICT DO NOTHING",
+            (uid,),
         )
-        uid = cur.lastrowid
-        conn.execute("INSERT OR IGNORE INTO members (conversation_id, user_id) VALUES ('general', ?)", (uid,))
-        row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
     return {"token": make_token(uid), "user": public_user(row)}
 
 
 @app.post("/api/login")
 def login(body: LoginIn):
     with db() as conn:
-        row = conn.execute("SELECT * FROM users WHERE username=?", (body.username.strip(),)).fetchone()
-    if not row or not verify_password(body.password, row["password_hash"]):
-        raise HTTPException(401, "Invalid username or password")
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute("INSERT OR IGNORE INTO members (conversation_id, user_id) VALUES ('general', ?)", (row["id"],))
-    conn.commit()
-    conn.close()
+        row = find_user_by_name(conn, body.username.strip())
+        if not row or not verify_password(body.password, row["password_hash"]):
+            raise HTTPException(401, "Invalid username or password")
+        conn.execute(
+            "INSERT INTO members (conversation_id, user_id) VALUES ('general', %s) ON CONFLICT DO NOTHING",
+            (row["id"],),
+        )
     return {"token": make_token(row["id"]), "user": public_user(row)}
 
 
 @app.get("/api/me")
 def me(user_id: int = Depends(get_current_user)):
     with db() as conn:
-        row = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+        row = conn.execute("SELECT * FROM users WHERE id=%s", (user_id,)).fetchone()
     if not row:
         raise HTTPException(404, "User not found")
     return public_user(row)
@@ -305,7 +335,7 @@ def me(user_id: int = Depends(get_current_user)):
 def search_users(q: str = Query(min_length=1), user_id: int = Depends(get_current_user)):
     with db() as conn:
         rows = conn.execute(
-            "SELECT id, username, avatar_url FROM users WHERE username LIKE ? AND id != ? LIMIT 10",
+            "SELECT id, username, avatar_url FROM users WHERE username ILIKE %s AND id != %s LIMIT 10",
             (f"%{q}%", user_id),
         ).fetchall()
     return [public_user(r) for r in rows]
@@ -359,15 +389,15 @@ async def set_avatar(file: UploadFile = File(...), user_id: int = Depends(get_cu
     (target_dir / filename).write_bytes(data)
     url = f"/uploads/avatars/{filename}"
     with db() as conn:
-        conn.execute("UPDATE users SET avatar_url=? WHERE id=?", (url, user_id))
-        row = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+        conn.execute("UPDATE users SET avatar_url=%s WHERE id=%s", (url, user_id))
+        row = conn.execute("SELECT * FROM users WHERE id=%s", (user_id,)).fetchone()
     return {"user": public_user(row)}
 
 
 @app.get("/api/users/{user_id}")
 def get_user_profile(user_id: int, me: int = Depends(get_current_user)):
     with db() as conn:
-        row = conn.execute("SELECT id, username, avatar_url FROM users WHERE id=?", (user_id,)).fetchone()
+        row = conn.execute("SELECT id, username, avatar_url FROM users WHERE id=%s", (user_id,)).fetchone()
     if not row:
         raise HTTPException(404, "User not found")
     return {**public_user(row), "is_self": user_id == me}
@@ -410,17 +440,26 @@ def list_stickers():
 def find_or_create_dm(conn, me_id: int, other_id: int) -> str:
     rows = conn.execute(
         """SELECT c.id FROM conversations c
-           JOIN members m1 ON m1.conversation_id=c.id AND m1.user_id=?
-           JOIN members m2 ON m2.conversation_id=c.id AND m2.user_id=?
+           JOIN members m1 ON m1.conversation_id=c.id AND m1.user_id=%s
+           JOIN members m2 ON m2.conversation_id=c.id AND m2.user_id=%s
            WHERE c.type='dm'""",
         (me_id, other_id),
     ).fetchall()
     if rows:
         return rows[0]["id"]
     cid = uuid.uuid4().hex[:16]
-    conn.execute("INSERT INTO conversations (id, type, created_at) VALUES (?, 'dm', ?)", (cid, int(time.time())))
-    conn.execute("INSERT INTO members (conversation_id, user_id) VALUES (?, ?)", (cid, me_id))
-    conn.execute("INSERT INTO members (conversation_id, user_id) VALUES (?, ?)", (cid, other_id))
+    conn.execute(
+        "INSERT INTO conversations (id, type, created_at) VALUES (%s,'dm',%s)",
+        (cid, int(time.time())),
+    )
+    conn.execute(
+        "INSERT INTO members (conversation_id, user_id) VALUES (%s,%s) ON CONFLICT DO NOTHING",
+        (cid, me_id),
+    )
+    conn.execute(
+        "INSERT INTO members (conversation_id, user_id) VALUES (%s,%s) ON CONFLICT DO NOTHING",
+        (cid, other_id),
+    )
     return cid
 
 
@@ -431,7 +470,7 @@ def list_conversations(user_id: int = Depends(get_current_user)):
             """SELECT c.id, c.type FROM conversations c
                WHERE c.type='general'
                   OR EXISTS (SELECT 1 FROM members m
-                             WHERE m.conversation_id=c.id AND m.user_id=?)
+                             WHERE m.conversation_id=c.id AND m.user_id=%s)
                ORDER BY c.type""",
             (user_id,),
         ).fetchall()
@@ -451,7 +490,7 @@ def list_conversations(user_id: int = Depends(get_current_user)):
             else:
                 other = conv_other_user(conn, r["id"], user_id)
                 last = conn.execute(
-                    "SELECT text, kind, created_at FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT 1",
+                    "SELECT text, kind, file_name, created_at FROM messages WHERE conversation_id=%s ORDER BY id DESC LIMIT 1",
                     (r["id"],),
                 ).fetchone()
                 result.append({
@@ -469,10 +508,8 @@ def list_conversations(user_id: int = Depends(get_current_user)):
 @app.post("/api/conversations/dm")
 def open_dm(body: NewDMIn, user_id: int = Depends(get_current_user)):
     with db() as conn:
-        other = conn.execute(
-            "SELECT * FROM users WHERE username=? AND id!=?", (body.username.strip(), user_id)
-        ).fetchone()
-        if not other:
+        other = find_user_by_name(conn, body.username.strip())
+        if not other or other["id"] == user_id:
             raise HTTPException(404, "User not found")
         cid = find_or_create_dm(conn, user_id, other["id"])
     return {"id": cid}
@@ -489,16 +526,16 @@ def get_messages(conv_id: str, before: int = Query(default=0), limit: int = Quer
             rows = conn.execute(
                 f"""SELECT {msg_cols}
                    FROM messages m JOIN users u ON u.id=m.sender_id
-                   WHERE m.conversation_id=? AND m.id < ?
-                   ORDER BY m.id DESC LIMIT ?""",
+                   WHERE m.conversation_id=%s AND m.id < %s
+                   ORDER BY m.id DESC LIMIT %s""",
                 (conv_id, before, limit),
             ).fetchall()
         else:
             rows = conn.execute(
                 f"""SELECT {msg_cols}
                    FROM messages m JOIN users u ON u.id=m.sender_id
-                   WHERE m.conversation_id=?
-                   ORDER BY m.id DESC LIMIT ?""",
+                   WHERE m.conversation_id=%s
+                   ORDER BY m.id DESC LIMIT %s""",
                 (conv_id, limit),
             ).fetchall()
     msgs = [dict(r) for r in rows]
@@ -559,19 +596,21 @@ async def websocket_endpoint(ws: WebSocket, token: str = ""):
             with db() as conn:
                 if not is_member(conn, conv_id, user_id):
                     continue
-                cur = conn.execute(
+                row = conn.execute(
                     """INSERT INTO messages (conversation_id, sender_id, text, kind, media_url,
                                              shape, file_name, file_size, created_at)
-                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                       RETURNING id""",
                     (conv_id, user_id, text, kind, media, shape, file_name, file_size, int(time.time())),
-                )
-                row = conn.execute(
+                ).fetchone()
+                msg_id = row["id"]
+                full = conn.execute(
                     """SELECT m.id, m.text, m.kind, m.media_url, m.shape, m.file_name, m.file_size,
                               m.created_at, m.sender_id, u.username AS sender, u.avatar_url AS sender_avatar
-                       FROM messages m JOIN users u ON u.id=m.sender_id WHERE m.id=?""",
-                    (cur.lastrowid,),
+                       FROM messages m JOIN users u ON u.id=m.sender_id WHERE m.id=%s""",
+                    (msg_id,),
                 ).fetchone()
-            await manager.broadcast_new_message(conv_id, dict(row), user_id)
+            await manager.broadcast_new_message(conv_id, dict(full), user_id)
     except WebSocketDisconnect:
         pass
     finally:
